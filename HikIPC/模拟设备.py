@@ -69,6 +69,11 @@ def md5(s):
     return hashlib.md5(s.encode()).hexdigest()
 
 
+def _tag(txt, name):
+    m = re.search(r"<%s>(.*?)</%s>" % (name, name), txt, re.S)
+    return m.group(1).strip() if m else ""
+
+
 def udp_server(bind_ip, port=37020, http_port=18080):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -80,15 +85,56 @@ def udp_server(bind_ip, port=37020, http_port=18080):
         except OSError:
             continue
         txt = data.decode("utf-8", "ignore")
-        if "<Types>inquiry</Types>" not in txt and "<Probe>" not in txt:
+        if "<Probe>" not in txt:
             continue
-        m = re.search(r"<Uuid>(.*?)</Uuid>", txt)
-        uid = m.group(1) if m else "00000000-0000-0000-0000-000000000000"
-        print("[SADP] 收到探测 from %s:%d，回包" % addr)
+        types = _tag(txt, "Types").lower()
+        uid = _tag(txt, "Uuid") or "00000000-0000-0000-0000-000000000000"
+
+        # ---- 下发类：update / activate / reboot ----
+        if types in ("update", "activate", "reboot"):
+            pwd = _tag(txt, "Password")
+            print("[SADP] 收到 %s from %s:%d pwd=%s" %
+                  (types, addr[0], addr[1], "***" if pwd else ""))
+            if types == "update":
+                if pwd != STATE["pwd"]:
+                    s.sendto(b"<?xml version=\"1.0\" encoding=\"utf-8\"?><ResponseStatus>"
+                             b"<Result>denied</Result></ResponseStatus>", (addr[0], addr[1]))
+                    continue
+                ip = _tag(txt, "IPv4Address")
+                mask = _tag(txt, "IPv4SubnetMask")
+                gw = _tag(txt, "IPv4Gateway")
+                if ip:
+                    STATE["ip"] = ip
+                if mask:
+                    STATE["mask"] = mask
+                if gw:
+                    STATE["gw"] = gw
+                print("[SADP] 改 IP → %s / %s / %s" % (STATE["ip"], STATE["mask"], STATE["gw"]))
+                s.sendto(b"<?xml version=\"1.0\" encoding=\"utf-8\"?><ResponseStatus>"
+                         b"<Result>success</Result></ResponseStatus>", (addr[0], addr[1]))
+                continue
+            if types == "reboot":
+                print("[SADP] 重启（模拟）")
+                s.sendto(b"<?xml version=\"1.0\" encoding=\"utf-8\"?><ResponseStatus>"
+                         b"<Result>success</Result></ResponseStatus>", (addr[0], addr[1]))
+                continue
+            # activate：密码至少要 8 位
+            if len(pwd) < 8:
+                res = b"riskpassword"
+            else:
+                STATE["pwd"] = pwd
+                res = b"success"
+                print("[SADP] 激活，密码设为 %s" % pwd)
+            s.sendto(b"<?xml version=\"1.0\" encoding=\"utf-8\"?><ResponseStatus><Result>"
+                     + res + b"</Result></ResponseStatus>", (addr[0], addr[1]))
+            continue
+
+        # ---- 搜索类：inquiry / inquiry_v32 ----
+        print("[SADP] 收到 %s from %s:%d，回包" % (types or "?", addr[0], addr[1]))
         body = PROBE_MATCH.format(uuid=uid, model=STATE["model"], sn=STATE["sn"],
                                   http_port=http_port, ip=STATE["ip"],
                                   mask=STATE["mask"], gw=STATE["gw"], fw=STATE["fw"])
-        s.sendto(body.encode("utf-8"), addr)
+        s.sendto(body.encode("utf-8"), (addr[0], addr[1]))
 
 
 class H(BaseHTTPRequestHandler):
@@ -186,6 +232,7 @@ class H(BaseHTTPRequestHandler):
 def main():
     bind_ip = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.2"
     http_port = int(sys.argv[2]) if len(sys.argv) > 2 else 18080
+    STATE["ip"] = bind_ip
     threading.Thread(target=udp_server, args=(bind_ip, 37020, http_port), daemon=True).start()
     print("[HTTP] ISAPI 监听 %s:%d  账号 %s / %s" %
           (bind_ip, http_port, STATE["user"], STATE["pwd"]))

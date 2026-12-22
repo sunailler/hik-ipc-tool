@@ -28,6 +28,7 @@ class MainActivity : Activity() {
     private val pool = Executors.newFixedThreadPool(4)
 
     private lateinit var sadp: Sadp
+    private lateinit var sadpCfg: SadpConfig
     private val devices = LinkedHashMap<String, IpcDevice>()
     private val selected = HashSet<String>()
 
@@ -43,8 +44,9 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         sadp = Sadp(this)
+        sadpCfg = SadpConfig(this)
         setContentView(buildUi())
-        log("就绪。同网段用「组播」，跨网段填 IP 段后点「段扫描」")
+        log("就绪 v0.2：改 IP 先走 SADP（不依赖 HTTP 端口），失败自动退回 ISAPI")
     }
 
     override fun onDestroy() {
@@ -66,7 +68,7 @@ class MainActivity : Activity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "海康 IPC 运维  v0.1 demo"
+            text = "海康 IPC 运维  v0.2"
             textSize = 18f
             setTypeface(typeface, Typeface.BOLD)
         })
@@ -171,6 +173,23 @@ class MainActivity : Activity() {
             setOnClickListener { dialogRename() }
         }, weight())
         root.addView(row3)
+
+        // 第二排：SADP 专有操作
+        val row4 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row4.addView(Button(this).apply {
+            text = "激活"
+            setOnClickListener { dialogActivate() }
+        }, weight())
+        row4.addView(Button(this).apply {
+            text = "重启"
+            setOnClickListener { dialogPassword("批量重启（SADP）") { pwd -> doReboot(pwd) } }
+        }, weight())
+        row4.addView(TextView(this).apply {
+            text = "  SADP 通道"
+            textSize = 11f
+            setTextColor(0xFF8A97A5.toInt())
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(row4)
 
         // 日志
         logView = TextView(this).apply {
@@ -337,21 +356,93 @@ class MainActivity : Activity() {
             return
         }
         var base = (parts[0] shl 24) or (parts[1] shl 16) or (parts[2] shl 8) or parts[3]
-        log("开始改 IP：起点 $startIp 步长 $step")
+        log("开始改 IP：起点 $startIp 步长 $step（先 SADP，失败退 ISAPI）")
         ts.forEachIndexed { i, d ->
             val v = base + i * step
             val newIp = "${(v ushr 24) and 255}.${(v ushr 16) and 255}.${(v ushr 8) and 255}.${v and 255}"
             d.result = "执行中…"
             pool.execute {
-                val (ok, msg) = try {
-                    Isapi(d.ip, d.httpPort, "admin", pwd).setIp(newIp, mask, gw)
-                } catch (e: Exception) {
-                    false to "异常：${e.message}"
+                var ok = false
+                var msg = ""
+                // 1) SADP 通道：不依赖 HTTP，端口被改/Web 关闭也能改
+                if (pwd.isNotEmpty() && d.mac.matches(Regex("([0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}"))) {
+                    val r = sadpCfg.updateNetwork(d.mac, pwd, newIp, mask, gw, false, d.ip)
+                    if (r.success) {
+                        ok = true
+                        msg = "SADP 改 IP → $newIp"
+                    } else {
+                        msg = "SADP 失败（${r.message}）"
+                    }
                 }
+                // 2) ISAPI 通道兜底
+                if (!ok) {
+                    val r2 = try {
+                        Isapi(d.ip, d.httpPort, "admin", pwd).setIp(newIp, mask, gw)
+                    } catch (e: Exception) {
+                        false to "ISAPI 异常：${e.message}"
+                    }
+                    ok = r2.first
+                    msg = if (ok) "ISAPI 改 IP → $newIp" else "$msg / ${r2.second}"
+                }
+                val finalOk = ok
+                val finalMsg = msg
                 ui.post {
-                    d.result = (if (ok) "✔ " else "✘ ") + msg
+                    d.result = (if (finalOk) "✔ " else "✘ ") + finalMsg
                     adapter.notifyDataSetChanged()
-                    log("${d.ip} → $msg")
+                    log("${d.ip} → $finalMsg")
+                }
+            }
+        }
+    }
+
+    private fun dialogActivate() {
+        val ts = targets()
+        if (ts.isEmpty()) {
+            toast("请先勾选设备")
+            return
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val ePwd = edit("初始密码（8~16 位，含两类字符）", "").apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        box.addView(ePwd)
+        AlertDialog.Builder(this)
+            .setTitle("激活 ${ts.size} 台设备（SADP）")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("执行") { _, _ ->
+                val pwd = ePwd.text.toString()
+                if (pwd.length < 8) {
+                    toast("密码至少 8 位")
+                    return@setPositiveButton
+                }
+                ts.forEach { d ->
+                    d.result = "执行中…"
+                    pool.execute {
+                        val r = sadpCfg.activate(d.mac, pwd, d.ip)
+                        ui.post {
+                            d.result = (if (r.success) "✔ " else "✘ ") + r.message
+                            adapter.notifyDataSetChanged()
+                            log("激活 ${d.ip} → ${r.message}")
+                        }
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun doReboot(pwd: String) {
+        targets().forEach { d ->
+            d.result = "执行中…"
+            pool.execute {
+                val r = sadpCfg.reboot(d.mac, pwd, d.ip)
+                ui.post {
+                    d.result = (if (r.success) "✔ " else "✘ ") + r.message
+                    adapter.notifyDataSetChanged()
+                    log("重启 ${d.ip} → ${r.message}")
                 }
             }
         }

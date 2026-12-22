@@ -4,10 +4,11 @@
 海康 IPC 批量运维工具（单文件，仅用 Python 标准库，免 pip 安装）
 
 功能
-  1. SADP 搜索：局域网组播 239.255.255.250:37020
+  1. SADP 搜索：局域网组播 239.255.255.250:37020（同时发 inquiry + inquiry_v32）
   2. 跨网段搜索：按 IP 段逐个单播探测（需三层路由可达）
-  3. 批量改 IP / 掩码 / 网关 / HTTP 端口 / DHCP
+  3. 批量改 IP / 掩码 / 网关 / HTTP 端口 / DHCP：先走 SADP 下发，失败退 ISAPI
   4. 批量改密码、批量改设备名（前缀+序号）、批量校时、批量重启、批量激活
+     （重启/激活优先 SADP，未激活设备也能处理）
   5. 台账导出 CSV（Excel 直接打开不乱码）
 
 运行
@@ -21,7 +22,14 @@
   发到 239.255.255.250:37020（组播）或 <设备IP>:37020（单播，跨网段用）
   设备回 ProbeMatch XML：DeviceType/DeviceSN/MAC/IPv4Address/.../Activated
 
-  配置走 ISAPI（HTTP Digest），端口默认 80
+  SADP 下发包（改 IP / 激活 / 重启，UDP 37020，回 <Result>success|denied|...）：
+    <Probe><Uuid/><Types>update</Types><MAC/><Password/>
+           <IPv4Address/><CommandPort/><IPv4SubnetMask/><IPv4Gateway/><DHCP/></Probe>
+    <Probe><Uuid/><MAC/><Types>activate</Types><Password/></Probe>
+    <Probe><Uuid/><MAC/><Types>reboot</Types><Password/></Probe>
+  下发用临时端口收发，不抢 37020，SADPTool 同时开着也不打架。
+
+  其余配置走 ISAPI（HTTP Digest），端口默认 80
 """
 
 import concurrent.futures
@@ -40,16 +48,28 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 SADP_PORT = 37020
 SADP_MCAST = "239.255.255.250"
 APP_PORT = 8765
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 
 # ----------------------------------------------------------------------------
 # SADP 探测
 # ----------------------------------------------------------------------------
-def probe_packet() -> bytes:
+def probe_packet(kind="inquiry") -> bytes:
     u = str(uuid.uuid4()).upper()
     return ('<?xml version="1.0" encoding="utf-8"?>\r\n'
-            '<Probe><Uuid>%s</Uuid><Types>inquiry</Types></Probe>' % u).encode("utf-8")
+            '<Probe><Uuid>%s</Uuid><Types>%s</Types></Probe>' % (u, kind)).encode("utf-8")
+
+
+def probe_packets():
+    """inquiry + inquiry_v32 一起发：部分老固件只认 v32，只发一种会“ping 得通却搜不到”"""
+    return [probe_packet("inquiry"), probe_packet("inquiry_v32")]
+
+
+def _is_mac(mac):
+    m = _norm_mac(mac)
+    if len(m) != 17:
+        return False
+    return all(c in "0123456789ABCDEF-" for c in m)
 
 
 def _norm_mac(mac: str) -> str:
@@ -219,10 +239,11 @@ class Discovery:
                              (SADP_MCAST, SADP_PORT, iface, duration))
                     end = time.time() + max(1, duration)
                     while time.time() < end and not self._stop.is_set():
-                        try:
-                            sock.sendto(probe_packet(), (SADP_MCAST, SADP_PORT))
-                        except OSError as e:
-                            self.log("发送失败: %s" % e)
+                        for pkt in probe_packets():
+                            try:
+                                sock.sendto(pkt, (SADP_MCAST, SADP_PORT))
+                            except OSError as e:
+                                self.log("发送失败: %s" % e)
                         time.sleep(0.6)
                 else:
                     ips = expand_range(start_ip, end_ip)
@@ -232,21 +253,22 @@ class Discovery:
                     self.progress = {"mode": "跨网段", "sent": 0, "total": len(ips)}
                     self.log("跨网段单播探测 %s ~ %s，共 %d 个地址，端口 %d" %
                              (start_ip, end_ip, len(ips), port))
-                    pkt = probe_packet()
+                    pkt = probe_packets()
                     n = 0
                     for ip in ips:
                         if self._stop.is_set():
                             break
                         try:
-                            sock.sendto(pkt, (ip, port))
+                            for one in pkt:
+                                sock.sendto(one, (ip, port))
                         except OSError:
                             pass
                         n += 1
                         if n % 32 == 0:
                             self.progress["sent"] = n
                             time.sleep(0.01)
-                        if n % 1024 == 0:
-                            pkt = probe_packet()
+                        if n % 512 == 0:
+                            pkt = probe_packets()
                     self.progress["sent"] = n
                     # 收尾等待回包
                     self.log("发送完毕，等待回包…")
@@ -551,6 +573,132 @@ def isapi_error(txt):
 
 
 # ----------------------------------------------------------------------------
+# SADP 下发：改 IP / 激活 / 重启（不走 HTTP，未激活或 Web 关闭也能用）
+# ----------------------------------------------------------------------------
+SADP_BROADCAST = "255.255.255.255"
+
+_SADP_CODE_MSG = {
+    "success": "SADP 下发成功",
+    "ok": "SADP 下发成功",
+    "denied": "设备拒绝：密码错误或权限不足",
+    "failure": "设备未接受参数（网段/掩码/网关不合法？）",
+    "riskpassword": "密码强度不足",
+    "notsupport": "该固件不支持 SADP 下发，请走 ISAPI",
+}
+
+
+def _xml_esc(s):
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def sadp_update_xml(mac, pwd, ip, mask, gw, dhcp=False, cmd_port=8000):
+    return ('<?xml version="1.0" encoding="utf-8"?>'
+            '<Probe><Uuid>%s</Uuid><Types>update</Types><PWErrorParse>true</PWErrorParse>'
+            '<MAC>%s</MAC><Password>%s</Password>'
+            '<IPv4Address>%s</IPv4Address><CommandPort>%d</CommandPort>'
+            '<IPv4SubnetMask>%s</IPv4SubnetMask><IPv4Gateway>%s</IPv4Gateway>'
+            '<DHCP>%s</DHCP></Probe>'
+            % (str(uuid.uuid4()).upper(), _xml_esc(mac), _xml_esc(pwd), _xml_esc(ip),
+               cmd_port, _xml_esc(mask), _xml_esc(gw), "true" if dhcp else "false"))
+
+
+def sadp_activate_xml(mac, pwd):
+    return ('<?xml version="1.0" encoding="utf-8"?>'
+            '<Probe><Uuid>%s</Uuid><MAC>%s</MAC><Types>activate</Types>'
+            '<Password>%s</Password></Probe>'
+            % (str(uuid.uuid4()).upper(), _xml_esc(mac), _xml_esc(pwd)))
+
+
+def sadp_reboot_xml(mac, pwd):
+    return ('<?xml version="1.0" encoding="utf-8"?>'
+            '<Probe><Uuid>%s</Uuid><MAC>%s</MAC><Types>reboot</Types>'
+            '<Password>%s</Password></Probe>'
+            % (str(uuid.uuid4()).upper(), _xml_esc(mac), _xml_esc(pwd)))
+
+
+def sadp_send(xml, target_ip="", iface="0.0.0.0", tries=3, timeout=2.5):
+    """发一条 SADP 下发报文，等 <Result>/<Status>。返回 (ok, msg, code)"""
+    payload = xml.encode("utf-8")
+    last = (False, "无响应（设备没收到，或固件不支持 SADP 下发）", "")
+    for _ in range(max(1, tries)):
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SIO_UDP_CONNRESET"):
+                try:
+                    s.ioctl(socket.SIO_UDP_CONNRESET, False)
+                except Exception:
+                    pass
+            # 用临时端口：设备把回包发回源端口，不必和 SADPTool 抢 37020
+            s.bind((iface, 0))
+            try:
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+            except Exception:
+                pass
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            except Exception:
+                pass
+            s.settimeout(0.4)
+            for dst in ((SADP_MCAST, SADP_PORT), (SADP_BROADCAST, SADP_PORT)):
+                try:
+                    s.sendto(payload, dst)
+                except OSError:
+                    pass
+            if target_ip:
+                try:
+                    s.sendto(payload, (target_ip, SADP_PORT))
+                except OSError:
+                    pass
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                try:
+                    data, _addr = s.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                txt = data.decode("utf-8", "ignore")
+                if "<Result" not in txt and "<Status" not in txt:
+                    continue
+                code = ""
+                for tag in ("Result", "Status"):
+                    a = txt.find("<%s>" % tag)
+                    b = txt.find("</%s>" % tag)
+                    if a >= 0 and b > a:
+                        code = txt[a + len(tag) + 2:b].strip()
+                        break
+                low = code.lower()
+                ok = low in ("success", "ok")
+                msg = _SADP_CODE_MSG.get(low) or ("未知结果：%s" % code if code else "设备返回空结果")
+                return ok, msg, code
+        except Exception as e:
+            last = (False, "SADP 发送异常: %s" % e, "")
+        finally:
+            try:
+                if s:
+                    s.close()
+            except Exception:
+                pass
+        time.sleep(0.2)
+    return last
+
+
+def sadp_update(mac, pwd, ip, mask, gw, dhcp=False, target_ip="", iface="0.0.0.0"):
+    return sadp_send(sadp_update_xml(mac, pwd, ip, mask, gw, dhcp), target_ip, iface)
+
+
+def sadp_activate(mac, pwd, target_ip="", iface="0.0.0.0"):
+    return sadp_send(sadp_activate_xml(mac, pwd), target_ip, iface)
+
+
+def sadp_reboot(mac, pwd, target_ip="", iface="0.0.0.0"):
+    return sadp_send(sadp_reboot_xml(mac, pwd), target_ip, iface)
+
+
+# ----------------------------------------------------------------------------
 # 批量执行
 # ----------------------------------------------------------------------------
 class Runner:
@@ -576,10 +724,26 @@ class Runner:
             try:
                 port = int(dev.get("httpPort") or 80)
                 cli = Isapi(ip, port, p.get("user") or "admin", p.get("oldpwd") or "")
+                pwd = p.get("oldpwd") or ""
+                mac = _norm_mac(dev.get("mac", ""))
                 if action == "ip":
                     newip = p["newIps"].get(ip)
-                    ok, msg = cli.set_ip(newip, p["mask"], p["gw"],
-                                         bool(p.get("dhcp")), p.get("httpPort") and int(p["httpPort"]))
+                    ok, msg = False, ""
+                    # ① SADP 通道优先：不依赖 HTTP 端口，80 被改/Web 关掉也能改
+                    if pwd and _is_mac(mac):
+                        ok, msg, code = sadp_update(mac, pwd, newip, p["mask"], p["gw"],
+                                                    bool(p.get("dhcp")), ip)
+                        if ok:
+                            msg = "SADP 改 IP → %s" % newip
+                    # ② ISAPI 兜底
+                    if not ok:
+                        ok2, msg2 = cli.set_ip(newip, p["mask"], p["gw"],
+                                               bool(p.get("dhcp")),
+                                               p.get("httpPort") and int(p["httpPort"]))
+                        if ok2:
+                            ok, msg = True, "ISAPI 改 IP → %s" % newip
+                        else:
+                            msg = ("%s / %s" % (msg, msg2)) if msg else msg2
                 elif action == "pwd":
                     ok, msg = cli.change_password(p["newpwd"])
                 elif action == "name":
@@ -587,9 +751,20 @@ class Runner:
                 elif action == "time":
                     ok, msg = cli.set_time()
                 elif action == "reboot":
-                    ok, msg = cli.reboot()
+                    ok, msg = False, ""
+                    if pwd and _is_mac(mac):
+                        ok, msg, _c = sadp_reboot(mac, pwd, ip)
+                    if not ok:
+                        ok2, msg2 = cli.reboot()
+                        ok, msg = (True, "已重启（ISAPI）") if ok2 else (False, msg or msg2)
                 elif action == "activate":
-                    ok, msg = cli.activate(p.get("newpwd") or p.get("pwd") or "")
+                    newp = p.get("newpwd") or p.get("pwd") or ""
+                    ok, msg = False, ""
+                    if _is_mac(mac):
+                        ok, msg, _c = sadp_activate(mac, newp, ip)
+                    if not ok:
+                        ok2, msg2 = cli.activate(newp)
+                        ok, msg = (ok2, msg2) if ok2 else (False, msg or msg2)
                 else:
                     ok, msg = False, "未知操作"
             except Exception as e:
@@ -841,11 +1016,13 @@ footer{height:130px;background:#151e28;color:#9fb0c2;font:12px/1.5 Consolas,mono
       <button data-act="name">按勾选顺序命名</button>
       <button data-act="time">批量校时</button>
       <button data-act="reboot" class="warn">批量重启</button>
+      <button data-act="activate">批量激活</button>
     </div></div>
 
     <div class="card"><h4>说明</h4><div class="body" style="color:#66707a;font-size:12px;line-height:1.7">
-      改 IP 用的是 ISAPI 的静态地址下发，要求设备已激活、密码正确。<br>
-      跨网段搜索需要三层路由可达，端口默认 37020。<br>
+      改 IP 先走 SADP 通道（UDP 下发，不依赖 80 端口，Web 关掉/端口被改也能改），失败自动退回 ISAPI。<br>
+      激活、重启同样优先 SADP，所以未激活设备也能处理。<br>
+      跨网段搜索需要三层路由可达，端口默认 37020；同时发 inquiry 和 inquiry_v32，老固件才搜得到。<br>
       改 IP 后设备会换地址，建议先小批量试 1～2 台。
     </div></div>
   </div>
@@ -899,6 +1076,10 @@ document.querySelectorAll('[data-act]').forEach(b => b.onclick = async () => {
     tip = '按勾选顺序命名为 ' + p.prefix + p.start + ' 起？';
   } else if(act === 'reboot'){
     tip = '让 ' + targets.length + ' 台设备重启？';
+  } else if(act === 'activate'){
+    p.newpwd = prompt('给未激活设备设置初始密码（8~16 位，至少含字母+数字或大写+小写）');
+    if(!p.newpwd) return;
+    tip = '激活 ' + targets.length + ' 台设备？密码会写进设备，请记好';
   } else {
     tip = '对 ' + targets.length + ' 台设备执行 ' + act + '？';
   }
