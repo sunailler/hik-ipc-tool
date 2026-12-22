@@ -1,0 +1,24 @@
+name: sync-v020
+on:
+  push:
+    paths:
+      - '.github/workflows/sync-v020.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: download package
+        run: curl -fsSL -o /tmp/pkg.zip https://aka.doubaocdn.com/s/syNbmdNcqy
+      - name: extract over repo
+        run: unzip -o /tmp/pkg.zip -d .
+      - name: commit and push
+        run: |
+          git config user.name sunailler
+          git config user.email sunailler@gmail.com
+          git add -A
+          git commit -m "feat: v0.2.0 改 IP 双通道(SADP+ISAPI)、SADP 激活/重启、inquiry_v32 双报文" || echo nochange
+          git push
