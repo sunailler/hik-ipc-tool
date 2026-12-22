@@ -25,7 +25,7 @@ data class IpcDevice(
 /**
  * 海康 SADP 发现
  *   组播：探测包发到 239.255.255.250:37020
- *   跟网段：对每个 IP 单播发 <IP>:37020
+ *   跨网段：对每个 IP 单播发 <IP>:37020
  */
 class Sadp(private val ctx: Context) {
 
@@ -125,7 +125,7 @@ class Sadp(private val ctx: Context) {
         }.start()
     }
 
-    /** 跟网段：逐 IP 单播探测 */
+    /** 跨网段：逐 IP 单播探测 */
     fun scanRange(
         startIp: String,
         endIp: String,

@@ -44,7 +44,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         sadp = Sadp(this)
         setContentView(buildUi())
-        log("就绪。同网段用「组播」，跟网段填 IP 段后点「段扫描」")
+        log("就绪。同网段用「组播」，跨网段填 IP 段后点「段扫描」")
     }
 
     override fun onDestroy() {
@@ -247,7 +247,7 @@ class MainActivity : Activity() {
             toast("请填起始和结束 IP")
             return
         }
-        log("----- 跟网段扫描 $a ~ $b -----")
+        log("----- 跨网段扫描 $a ~ $b -----")
         setBusy(true)
         sadp.scanRange(a, b, ::log) { d ->
             ui.post { upsert(d) }
